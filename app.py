@@ -2200,9 +2200,10 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code,
                                     _udp_sendto(sock, reply, server_addr)
                                     join_match_received = True
                                     # extract server_coords from JOIN_MATCH content
+                                    # coord1/coord2 are 4-byte uint32 LE values (0x0FFFFFFF max)
                                     try:
                                         jc = frame.get("content") or b""
-                                        if len(jc) >= 10:
+                                        if len(jc) >= 8:
                                             def _dv(d, p):
                                                 r = 0; s = 0
                                                 while p < len(d):
@@ -2210,20 +2211,19 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code,
                                                     r |= (b & 0x7F) << s; s += 7
                                                     if not (b & 0x80): break
                                                 return r, p
-                                            # scan content for two large consecutive varints
-                                            # that match the session-fixed coord pattern
+                                            # scan for two consecutive varints both in range
+                                            # 0x01000000..0xFFFFFFFF (4-byte, session room ID)
                                             pos = 0; best = (0, 0)
-                                            while pos < len(jc) - 4:
+                                            while pos < len(jc) - 3:
                                                 v1, p1 = _dv(jc, pos)
-                                                if v1 > 0x0FFFFFFF and p1 < len(jc):
+                                                if 0x01000000 <= v1 <= 0xFFFFFFFF and p1 < len(jc):
                                                     v2, p2 = _dv(jc, p1)
-                                                    if v2 > 0x0FFFFFFF:
-                                                        best = (v1, v2)
-                                                        break
+                                                    if 0x01000000 <= v2 <= 0xFFFFFFFF:
+                                                        best = (v1, v2); break
                                                 pos += 1
                                             if best[0] and best[1] and real_movement_ctrl:
                                                 real_movement_ctrl.set_server_coords(best[0], best[1])
-                                                print_info(f"[🚀] ServerCoords set: {best[0]:X} {best[1]:X}")
+                                                print_info(f"[🚀] ServerCoords set: {best[0]:08X} {best[1]:08X}")
                                     except Exception:
                                         pass
             except asyncio.TimeoutError:
@@ -2555,6 +2555,7 @@ async def functional_lone_wolf(addrs, starter_packet, account_region, client_ver
                         raise ConnectionError("Cache expired")
                 resolved_ip = await resolve_host_cloudflare(ip)
                 reader, writer = await asyncio.open_connection(resolved_ip, int(port))
+                _tcp_connect_time = time.time()
                 bot_state.register_writer(uid_str, writer)
                 _writer_ref["w"] = writer
                 raw_sock = writer.get_extra_info('socket')
@@ -2636,7 +2637,12 @@ async def functional_lone_wolf(addrs, starter_packet, account_region, client_ver
                         data = await asyncio.wait_for(reader.read(8192), timeout=0.5)
                     except asyncio.TimeoutError:
                         no_response_count += 1; continue
-                    if not data: raise ConnectionError("Connection closed")
+                    if not data:
+                        # instant close after connect = banned account → stop looping
+                        if (time.time() - _tcp_connect_time) < 8.0 and reconnects == 0:
+                            print_warning(f"[BAN] {uid_str} TCP closed instantly — account skipped")
+                            return
+                        raise ConnectionError("Connection closed")
                     hex_data = data.hex()
                     packet_length = len(data)
                     no_response_count = 0
