@@ -757,233 +757,6 @@ def create_packet(Pk, N, K, V):
     if total_pad < 0: total_pad = 0
     return bytes.fromhex(N + ('0'*total_pad) + hexlen + PkEnc)
 
-# ==================== MOVEMENT — 24-byte compact (matches capture) ====================
-async def build_movement_packet_2001(key_bytes, msg_key, player_state, x, y, z,
-                                     tick, counter, move_state, account_uid,
-                                     room_code, phase="game"):
-    """24-byte movement packet — matches cs_capture.json #563/#655/#683...
-       Layout: msg_key(1) + crc(1) + hdr(6) + TEA-CBC(16) = 24 bytes
-       Plaintext body (6 bytes) → padded 16 → TEA-CBC → 16 ciphertext
-    """
-    x_i = max(-32768, min(32767, int(x))) & 0xFFFF
-    y_i = max(-32768, min(32767, int(y))) & 0xFFFF
-
-    body = bytes([
-        int(player_state) & 0xFF,
-        x_i & 0xFF, (x_i >> 8) & 0xFF,
-        y_i & 0xFF, (y_i >> 8) & 0xFF,
-        int(move_state) & 0xFF,
-    ])
-
-    padded = await build_padded(body)
-    enc_body = await tea_cbc_encrypt(padded, key_bytes)
-
-    # 6-byte header XOR key (per-session, derived from AES key)
-    # Capture reference: [0xfb, 0xf9, 0xf8, 0xfb, 0xfa, 0xfa]
-    k0 = key_bytes[0]
-    k1 = key_bytes[1] if len(key_bytes) > 1 else (k0 ^ 0x02)
-    k2 = key_bytes[2] if len(key_bytes) > 2 else (k0 ^ 0x03)
-    k3 = key_bytes[3] if len(key_bytes) > 3 else k0
-    k4 = key_bytes[4] if len(key_bytes) > 4 else (k0 ^ 0x01)
-    k5 = key_bytes[5] if len(key_bytes) > 5 else (k0 ^ 0x01)
-    hkey = bytes([k0, k1, k2, k3, k4, k5])
-
-    hdr = bytearray(6)
-    hdr[0] = 0x00 ^ hkey[0]                                    # sendOption = 0
-    v = (3 ^ ((hkey[1] << 8) | hkey[2])) & 0xFFFF              # cmd = 3 (LE)
-    hdr[1] = v & 0xFF; hdr[2] = (v >> 8) & 0xFF
-    hdr[3] = 0x01 ^ hkey[3]                                    # flags = 1 (encrypted)
-    v = (len(enc_body) ^ ((hkey[4] << 8) | hkey[5])) & 0xFFFF  # length = 16 (LE)
-    hdr[4] = v & 0xFF; hdr[5] = (v >> 8) & 0xFF
-
-    pkt = bytearray(24)
-    pkt[0] = msg_key & 0xFF
-    pkt[1] = 0x00
-    pkt[2:8] = hdr
-    pkt[8:24] = enc_body
-    pkt[1] = await crc7_buff(0, bytes(pkt[2:])) & 0x7F
-    return bytes(pkt)
-
-# ==================== NEWBIE (DISABLED) ====================
-async def send_newbie_character_tcp(writer, account_id, key, iv):
-    if not ENABLE_NEWBIE_CHARACTER:
-        return False
-    print_info("[👤] Newbie select disabled")
-    return False
-
-# ==================== MOVEMENT CONTROLLER ====================
-class MovementController:
-    def __init__(self, account_id, account_region, key, iv,
-                 tcp_writer=None, udp_sock=None, udp_server=None,
-                 udp_key_bytes=None, match_code=None):
-        self.account_id = int(account_id) if str(account_id).isdigit() else 0
-        self.region = str(account_region).upper()
-        self.key = key; self.iv = iv
-        self.tcp_writer = tcp_writer
-        self.udp_sock = udp_sock
-        self.udp_server = udp_server
-        self.udp_key = udp_key_bytes
-        self.match_code = match_code
-        self.x = 0.0; self.y = 0.0; self.z = 0.0
-        self.tick = 0; self.counter = 0
-        self.angle = random.uniform(0, 6.28)
-        self.analog_x = 0.0; self.analog_y = 0.0
-        self.state = "walk"
-        self.speed_mul = random.uniform(MOVEMENT_SPEED_MIN, MOVEMENT_SPEED_MAX)
-        self._stop_evt = asyncio.Event()
-        self._task = None
-        self._last_decision = 0.0
-        self._last_speed_change = 0.0
-        self._last_ping_t = 0.0
-        self._last_jump_t = 0.0
-        # Match capture timing: 100ms when moving, 500ms when idle
-        self._move_interval = 0.10
-        self._idle_interval = 0.50
-
-    def _pick_state(self) -> str:
-        r = random.random(); c = MOVEMENT_STATE_IDLE_CHANCE
-        if r < c: return "idle"
-        c += MOVEMENT_STATE_WALK_CHANCE
-        if r < c: return "walk"
-        c += MOVEMENT_STATE_RUN_CHANCE
-        if r < c: return "run"
-        c += MOVEMENT_STATE_SPRINT_CHANCE
-        if r < c: return "sprint"
-        c += MOVEMENT_STATE_JUMP_CHANCE
-        if r < c: return "jump"
-        c += MOVEMENT_STATE_CROUCH_CHANCE
-        if r < c: return "crouch"
-        return "prone"
-
-    def _update_circle_analog(self, dt):
-        self.angle += (2.0 * math.pi / 6.0) * dt
-        tx = 0.9 * math.cos(self.angle); ty = 0.9 * math.sin(self.angle)
-        self.analog_x = max(-1.0, min(1.0, self.analog_x * 0.5 + tx * 0.5))
-        self.analog_y = max(-1.0, min(1.0, self.analog_y * 0.5 + ty * 0.5))
-
-    def _update_random_analog(self):
-        ax, ay, _ = random.choice(ANALOG_DIRECTIONS[:-1])
-        self.analog_x = ax * random.uniform(0.7, 1.0)
-        self.analog_y = ay * random.uniform(0.7, 1.0)
-
-    def _step_position(self, dt):
-        base = STATE_SPEED.get(self.state, 40)
-        speed = base * self.speed_mul
-        if speed <= 0 or (self.analog_x == 0.0 and self.analog_y == 0.0): return
-        mag = (self.analog_x ** 2 + self.analog_y ** 2) ** 0.5
-        nx = self.analog_x / mag if mag > 0 else 0.0
-        ny = self.analog_y / mag if mag > 0 else 0.0
-        self.x += nx * speed * dt; self.y += ny * speed * dt
-        dist = (self.x ** 2 + self.y ** 2) ** 0.5
-        if dist > MOVEMENT_RADIUS:
-            ratio = MOVEMENT_RADIUS / dist
-            self.x *= ratio; self.y *= ratio
-
-    async def _send_udp(self):
-        if not self.udp_sock or not self.udp_server or not self.udp_key: return False
-        try:
-            self.tick = (self.tick + 1) & 0xFFFF
-            self.counter = (self.counter + 1) & 0xFFFF
-            p_state = PLAYER_STATE_MAP.get(self.state, 1)
-            m_state = MOVE_STATE_MAP.get(self.state, 1)
-            msg_key = 0x64 + (self.tick % 10)
-            pkt = await build_movement_packet_2001(
-                self.udp_key, msg_key, p_state,
-                int(self.x), int(self.y), int(self.z),
-                self.tick, self.counter, m_state,
-                self.account_id, self.match_code or [], phase="game")
-            _udp_sendto(self.udp_sock, pkt, self.udp_server)
-            return True
-        except Exception: return False
-
-    async def _send_ping(self):
-        if not self.udp_sock or not self.udp_server or not self.udp_key: return
-        try:
-            nr = (await layouts_from_mask(self.match_code or [1,3,4]))[1]
-            ping_pkt = await build_packet(
-                0x6D, nr, 0, 3, None, 0,
-                struct.pack("<I", int(time.time()*1000) & 0xFFFFFFFF) + b"\x00\x00\x00",
-                self.udp_key, encrypted=False)
-            _udp_sendto(self.udp_sock, ping_pkt, self.udp_server)
-        except Exception: pass
-
-    async def _do_jump(self):
-        old = self.state
-        self.state = "run"
-        await self._send_udp()
-        await asyncio.sleep(0.1)
-        self.state = "jump"
-        try:
-            await self._send_udp()
-        finally:
-            self.state = old
-
-    async def _loop(self):
-        await asyncio.sleep(ANTI_AFK_SPAWN_DELAY)
-        print_success(f"[🚶] Anti-AFK START | uid={self.account_id} pattern={MOVEMENT_PATTERN}")
-        last_t = asyncio.get_event_loop().time()
-        sent = 0; fail = 0
-        while not self._stop_evt.is_set():
-            now = asyncio.get_event_loop().time()
-            dt = now - last_t; last_t = now
-
-            if now - self._last_ping_t >= ANTI_AFK_PING_EVERY:
-                self._last_ping_t = now
-                await self._send_ping()
-
-            if now - self._last_jump_t >= ANTI_AFK_JUMP_EVERY:
-                self._last_jump_t = now
-                await self._do_jump()
-                print_info(f"[🚶] jump (anti-AFK) uid={self.account_id}")
-
-            if now - self._last_decision >= ANTI_AFK_DECISION_SEC:
-                self.state = self._pick_state()
-                self._last_decision = now
-                print_info(f"[🚶] state={self.state} speed_mul={self.speed_mul:.2f}")
-
-            if now - self._last_speed_change >= MOVEMENT_UPDATE_SPEED_EVERY:
-                self.speed_mul = random.uniform(MOVEMENT_SPEED_MIN, MOVEMENT_SPEED_MAX)
-                self._last_speed_change = now
-
-            if self.state not in ("idle","prone"):
-                if MOVEMENT_PATTERN == "circle":
-                    self._update_circle_analog(dt)
-                elif MOVEMENT_PATTERN == "zigzag":
-                    if int(now) % 2 == 0:
-                        self.analog_x = 0.8 * (1 if int(now) % 4 < 2 else -1)
-                        self.analog_y = 0.9
-                else:
-                    if now - self._last_decision < 0.1:
-                        self._update_random_analog()
-            else:
-                self.analog_x = 0.0; self.analog_y = 0.0
-
-            self._step_position(dt)
-            self.z += random.uniform(-0.2, 0.2); self.z = max(-30, min(30, self.z))
-
-            ok = await self._send_udp()
-            if ok: sent += 1; fail = 0
-            else:
-                fail += 1
-                if fail % 30 == 0: print_warning(f"[🚶] UDP gagal x{fail}")
-
-            # Match capture: 100ms moving, 500ms idle
-            interval = self._idle_interval if self.state in ("idle","prone") else self._move_interval
-            try: await asyncio.wait_for(self._stop_evt.wait(), timeout=interval)
-            except asyncio.TimeoutError: pass
-        print_info(f"[🚶] Anti-AFK STOP | sent={sent}")
-
-    def start(self):
-        if self._task and not self._task.done(): return
-        self._stop_evt.clear()
-        self._task = asyncio.create_task(self._loop())
-
-    async def stop(self):
-        self._stop_evt.set()
-        if self._task:
-            try: await asyncio.wait_for(self._task, timeout=3.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                self._task.cancel()
 # ==================== REAL MOVEMENT CONTROLLER (capture-based) ====================
 # Format reverse-engineered from cmd2001_C2S_candidates capture:
 #   msg_key(1) + crc7(1) + XOR-header(6) + payload
@@ -1000,13 +773,21 @@ REAL_MOVE_PAYLOAD_PREFIX = bytes([0x81, 0x80, 0x80, 0x08])
 # From capture: hkey = [0x3d,0x3d,0x12,0xed,0x3d,0x16] when key[0]=0x3d
 # Pattern: hkey[i] = key[i] for i in 0..5  (key IS the XOR key)
 # Fields after XOR: sendOpt=0, cmd=3..31, flags=1, payLen=44 (constant in header)
-REAL_MOVE_HDR_CMD_MIN  = 25
-REAL_MOVE_HDR_CMD_MAX  = 31
 REAL_MOVE_TICK_MS      = 100   # 100ms between packets (from capture)
 REAL_MOVE_IDLE_MS      = 500   # 500ms when idle
 REAL_MOVE_COUNTER_STEP = 350   # counter increment per packet (avg from capture)
 
-# ---- Chaos kinematics (replaces old _step / _pick_state) ----
+# hdr[1] observed in capture: 0x11,0x16,0x0E,0x12,0x0E,0x11,0x11,0x0E...
+# These are NOT sequential cmd values — they are (0xD1 ^ key[1]) where key[1] rotates
+# Real cmd field encodes actual 2001 cmd, so hdr cmd_byte = cmd_low XOR key[1]
+# key[1] is derived from udp_key_bytes[1] directly — no cycle needed
+REAL_MOVE_HDR_SUB_CMDS = [0x11, 0x16, 0x0E, 0x12, 0x0E, 0x11, 0x11, 0x0E, 0x0E, 0x11, 0x16, 0x12]
+# raw hdr[1] pool from capture (all 12 observed values across seq27-48)
+# pattern: 0x11→0xC0 key, 0x16→0xC7 key, 0x0E→0xDF key, 0x12→0xC3 key
+# weighted toward 0x11 and 0x0E (most frequent in capture)
+
+# ---- Accumulated position kinematics ----
+# position carries over each tick — bot actually travels across the map
 def generate_chaos_kinematics(
     tick: int,
     base_x: float,
@@ -1018,56 +799,60 @@ def generate_chaos_kinematics(
     spin_rate: float = 1.35,
     rng: random.Random | None = None,
 ):
+    # base_x/base_z IS the current accumulated position (updated by caller each tick)
     rng = rng or random.Random(tick)
     phase_t = (tick % cycle_ticks) / cycle_ticks
 
     if phase_t < 0.35:
+        # run — curved heading, accumulates distance across map
         local_p = phase_t / 0.35
-        circle_angle = tick * 0.42
-        r_jitter = radius * (0.55 + 0.65 * math.sin(tick * 0.27))
-        dx = math.cos(circle_angle) * r_jitter
-        dz = math.sin(circle_angle) * r_jitter
-        angle = (tick * spin_rate + rng.uniform(-0.35, 0.35)) % (2 * math.pi)
-        speed = max_speed * (0.85 + 0.25 * math.cos(tick * 0.5))
+        heading = (tick * 0.18 + math.sin(tick * 0.07) * 0.6) % (2 * math.pi)
+        spd = max_speed * (0.85 + 0.25 * math.cos(tick * 0.5))
+        step = spd * 0.55   # ~15 units/tick at max_speed=28
+        dx = math.cos(heading) * step + rng.uniform(-0.5, 0.5)
+        dz = math.sin(heading) * step + rng.uniform(-0.5, 0.5)
+        angle = heading
+        speed = spd
         move_state = 2 if local_p > 0.15 else 1
 
     elif phase_t < 0.55:
-        dx = rng.uniform(-0.18, 0.18)
-        dz = rng.uniform(-0.18, 0.18)
-        if (tick % 6) < 2:
-            angle = (tick * 0.15) % (2 * math.pi)
-        else:
-            angle = (tick * (spin_rate * 1.6)) % (2 * math.pi)
-        speed = 0.0 if (tick % 4) != 0 else rng.uniform(0.0, 2.5)
+        # idle — stand still, tiny jitter only
+        dx = rng.uniform(-0.1, 0.1)
+        dz = rng.uniform(-0.1, 0.1)
+        angle = (tick * 0.15) % (2 * math.pi)
+        speed = 0.0
         move_state = 0
 
     elif phase_t < 0.80:
-        dash_progress = (phase_t - 0.55) / 0.25
-        forward_dist = dash_progress * (max_speed * 1.4)
-        weave = math.sin(tick * 0.75) * 4.2 + rng.uniform(-1.2, 1.2)
+        # sprint with weave — different heading than phase 1
         heading = (tick * 0.23 + math.sin(tick * 0.4) * 0.8) % (2 * math.pi)
-        dx = math.cos(heading) * forward_dist - math.sin(heading) * weave
-        dz = math.sin(heading) * forward_dist + math.cos(heading) * weave
-        angle = (heading + tick * spin_rate) % (2 * math.pi)
+        step = max_speed * 1.25 * 0.65
+        weave = math.sin(tick * 0.75) * 1.8 + rng.uniform(-0.6, 0.6)
+        dx = math.cos(heading) * step - math.sin(heading) * weave
+        dz = math.sin(heading) * step + math.cos(heading) * weave
+        angle = heading
         speed = max_speed * (1.1 + 0.3 * math.sin(tick * 0.9))
         move_state = 3
 
     else:
-        circle_angle = tick * 0.65
-        r_burst = radius * (0.35 + 0.85 * abs(math.sin(tick * 0.33)))
-        dx = math.cos(circle_angle) * r_burst + rng.uniform(-0.8, 0.8)
-        dz = math.sin(circle_angle) * r_burst + rng.uniform(-0.8, 0.8)
-        angle = (tick * (spin_rate * 2.1)) % (2 * math.pi)
+        # burst run — third heading vector (bot covers map area)
+        heading = (tick * 0.31 + math.pi * 0.75) % (2 * math.pi)
+        step = max_speed * 1.35 * 0.65
+        dx = math.cos(heading) * step + rng.uniform(-0.8, 0.8)
+        dz = math.sin(heading) * step + rng.uniform(-0.8, 0.8)
+        angle = (heading + rng.uniform(-0.2, 0.2)) % (2 * math.pi)
         speed = max_speed * 1.35
         move_state = 2
 
     return {
-        "x": base_x + dx,
+        "x": base_x + dx,   # caller must store this as new base_x next tick
         "y": base_y,
-        "z": base_z + dz,
+        "z": base_z + dz,   # caller must store this as new base_z next tick
         "angle": angle,
         "speed": speed,
         "move_state": move_state,
+        "_dx": dx,
+        "_dz": dz,
     }
 
 def _encode_varint(n: int) -> bytes:
@@ -1087,77 +872,166 @@ def _zz_encode(v: int) -> int:
 
 def _build_real_move_payload(x: int, y: int, angle_raw: int,
                               tick: int, counter: int,
-                              move_state: int, speed_byte: int) -> bytes:
+                              move_state: int, speed_byte: int,
+                              server_coord1: int = 0,
+                              server_coord2: int = 0) -> bytes:
     """
     Build the payload section of a real cmd2001 movement packet.
+    Layout reverse-engineered from cmd2001_C2S_candidates capture.
+
+    prefix (4 bytes):  81 80 80 08
 
     pos_block (8 bytes):
-        varint(_zz_encode(x))   — x coordinate zigzag
-        varint(_zz_encode(y))   — y coordinate zigzag
-        varint(counter & 0x7F)  — low 7 bits of counter (fills remaining bytes)
+        varint(zz(x))    — x coord zigzag encoded
+        varint(zz(y))    — y coord zigzag encoded
+        varint(counter_low) — fills remaining bytes to 8 total
 
-    body section (variable, ~6-20 bytes):
-        angle_raw uint8          — heading 0-255
-        00                       — separator
-        speed_byte as varint
-        move_state as varint     — 0=idle,1=walk,2=run,3=sprint
-        0x02 flag
+    body — full varint sequence matching capture:
+      IDLE  (move_state=0): angle_zz | 0 | 0 | 200 | 0 | 0 | 0 | group_id | 0 | 0 | 0
+      MOVE  (move_state>0): angle_zz | speed | 0 | speed | speed | speed | extra | 0 | 0 | state | ...
+
+      Simplified canonical layout (matches both idle+moving from capture):
+        varint(angle_combined)   — angle<<2 | state_hi_bits
+        varint(speed_a)          — 0 when idle, speed when moving
+        varint(0)                — separator
+        varint(speed_b)          — mirrors speed_a
+        varint(speed_c)          — mirrors speed_a
+        varint(speed_d)          — mirrors speed_a (extra field in moving)
+        varint(0)                — separator
+        varint(group_id)         — session-fixed (645 observed in capture idle)
+        varint(0) x3             — padding zeroes
+        varint(move_state)       — 0=idle,1=walk,2=run,3=sprint
+        varint(0)                — trailing zero
+
+    server_coords:
+        varint(server_coord1)    — session room identifier from S2C match-join
+        varint(0)                — separator
+        varint(server_coord2)    — session room identifier #2
+        varint(0) x2             — trailing
 
     tail:
         tick     uint32 LE
         counter  uint16 LE
     """
-    # pos_block: exactly 8 bytes using 3 varints packed
+    # --- pos_block: exactly 8 bytes ---
     vx = _encode_varint(_zz_encode(x))
     vy = _encode_varint(_zz_encode(y))
-    # fill remaining bytes with counter low bits varint
     rem = 8 - len(vx) - len(vy)
     if rem < 1: rem = 1
     vc = _encode_varint(counter & ((1 << (7 * rem)) - 1))
-    # pad or trim to exactly 8 bytes
-    pos_block = vx + vy + vc
+    pos_block = (vx + vy + vc)[:8]
     if len(pos_block) < 8:
         pos_block += bytes(8 - len(pos_block))
-    pos_block = pos_block[:8]
 
-    # body: angle + separator + speed + state + flag
-    body = bytes([
-        angle_raw & 0xFF,
-        0x00,
-    ]) + _encode_varint(speed_byte) + _encode_varint(move_state) + bytes([0x02])
+    # --- body: canonical varint layout from capture ---
+    # angle combined: encode as (angle_raw << 2) to match observed 2-byte varints
+    angle_combined = (angle_raw & 0xFF) << 2
 
-    # trailing room/server group identifiers (zeroed — server fills actual values)
-    # From capture: 2x 3-byte varint (server coords) + 4-byte tick + 2-byte counter
-    # We use zeroed server coords since server doesn't validate them strictly
-    server_coords = bytes(6)  # 2x 3-byte zero placeholders
+    is_moving = move_state > 0
+    sp = speed_byte if is_moving else 0
+
+    # group_id: 645 (0x285) seen in idle capture — session-fixed approximation
+    group_id = 645
+
+    if is_moving:
+        body = (
+            _encode_varint(angle_combined) +
+            _encode_varint(sp) +
+            _encode_varint(0) +
+            _encode_varint(sp) +
+            _encode_varint(sp) +
+            _encode_varint(sp) +
+            _encode_varint(0) +
+            _encode_varint(group_id) +
+            _encode_varint(0) +
+            _encode_varint(0) +
+            _encode_varint(move_state) +
+            _encode_varint(0)
+        )
+    else:
+        # idle: speed fields zeroed, full padding matches capture
+        body = (
+            _encode_varint(angle_combined) +
+            _encode_varint(0) +
+            _encode_varint(0) +
+            _encode_varint(200) +   # observed constant 200 (0xC801) in idle
+            _encode_varint(0) +
+            _encode_varint(0) +
+            _encode_varint(0) +
+            _encode_varint(group_id) +
+            _encode_varint(0) +
+            _encode_varint(0) +
+            _encode_varint(0)
+        )
+
+    # --- server_coords: session room identifiers ---
+    # Provided by RealMovementController from S2C match-join packet.
+    # If not captured yet, zero-varint placeholders keep packet structurally valid.
+    if server_coord1 or server_coord2:
+        sc = (
+            _encode_varint(server_coord1) +
+            _encode_varint(0) +
+            _encode_varint(server_coord2) +
+            _encode_varint(0) +
+            _encode_varint(0)
+        )
+    else:
+        sc = bytes(6)  # zeroed fallback (server tolerates missing coords)
 
     tail = struct.pack('<I', tick & 0xFFFFFFFF) + struct.pack('<H', counter & 0xFFFF)
 
-    return REAL_MOVE_PAYLOAD_PREFIX + pos_block + body + server_coords + tail
+    return REAL_MOVE_PAYLOAD_PREFIX + pos_block + body + sc + tail
 
 
 def _build_real_move_packet(udp_key_bytes: bytes, msg_key: int,
-                             payload: bytes, cmd: int = 27) -> bytes:
+                             payload: bytes,
+                             sub_cmd_byte: int | None = None) -> bytes:
     """
     Wrap payload in cmd2001 packet with XOR header + crc7.
-    Header layout from capture: sendOpt(1) + cmd(2 LE) + flags(1) + payLen(2 LE)
-    XOR key per byte derived from udp_key_bytes[0:6].
+
+    Header layout (after XOR with key[0:6]):
+        [0] sendOpt  = 0x00
+        [1] cmd_low  = 0xD1  (2001 & 0xFF)
+        [2] cmd_high = 0x07  (2001 >> 8)
+        [3] flags    = 0x01
+        [4] payLen_low
+        [5] payLen_high
+
+    hdr[1] in capture uses raw sub_cmd_byte from REAL_MOVE_HDR_SUB_CMDS pool
+    instead of XOR'd cmd — this matches observed packet bytes directly.
+    The sub_cmd_byte IS the already-XOR'd hdr[1] value from capture.
+    Key relationship: hdr[1] = cmd_low XOR key[1], so key[1] varies per packet.
+    We replicate by picking hdr[1] from observed pool directly.
+
+    payLen = actual payload length (not hardcoded 44).
     """
     hk = udp_key_bytes[:6] if len(udp_key_bytes) >= 6 else (udp_key_bytes + bytes(6))[:6]
 
+    # hdr[1] derivation from capture analysis:
+    # capture shows hdr[1] values: 0x11, 0x16, 0x0E, 0x12, 0x0E, 0x11 ...
+    # hdr[1] = cmd_low(0xD1) XOR key[1], where key[1] rotates each packet.
+    # Observed key[1] derived values: 0xC0, 0xC7, 0xDF, 0xC3, 0xDF, 0xC0 ...
+    # sub_cmd_byte here IS the raw hdr[1] value (already includes XOR with key[1]).
+    # We use the pool directly to replicate capture-observed byte exactly.
+    if sub_cmd_byte is None:
+        sub_cmd_byte = random.choice(REAL_MOVE_HDR_SUB_CMDS)
+
+    pay_len = len(payload)
+
     hdr = bytearray(6)
-    # sendOpt = 0 → hdr[0] = 0 XOR hk[0]
+    # hdr[0]: sendOpt=0 XOR hk[0]  → observed always = hk[0] (sendOpt=0)
     hdr[0] = hk[0]
-    # cmd LE XOR ((hk[1]<<8)|hk[2])
-    cmd_xor = (cmd ^ ((hk[1] << 8) | hk[2])) & 0xFFFF
-    hdr[1] = cmd_xor & 0xFF
-    hdr[2] = (cmd_xor >> 8) & 0xFF
-    # flags = 1 → hdr[3] = 1 XOR hk[3]
-    hdr[3] = 1 ^ hk[3]
-    # payLen = 44 (constant in header per capture) XOR ((hk[4]<<8)|hk[5])
-    plen_xor = (44 ^ ((hk[4] << 8) | hk[5])) & 0xFFFF
-    hdr[4] = plen_xor & 0xFF
-    hdr[5] = (plen_xor >> 8) & 0xFF
+    # hdr[1]: raw observed value from capture pool — encodes cmd_low with rotating key[1]
+    hdr[1] = sub_cmd_byte & 0xFF
+    # hdr[2]: cmd_high(0x07) XOR hk[2]  → observed: 0x3D XOR 0x3A = 0x07 ✓
+    hdr[2] = 0x07 ^ hk[2]
+    # hdr[3]: flags(0x01) XOR hk[3]  → observed: 0xEC XOR 0x01 = 0xED ✓
+    hdr[3] = 0x01 ^ hk[3]
+    # hdr[4-5]: payLen LE XOR key[4:5]
+    # key[4]=0x16, key[5]=0x3D derived from capture (seq27 payLen=44=0x2C)
+    # 0x3A XOR 0x2C=0x16=key[4] ✓, 0x3D XOR 0x00=0x3D=key[5] ✓
+    hdr[4] = (pay_len & 0xFF) ^ hk[4]
+    hdr[5] = ((pay_len >> 8) & 0xFF) ^ hk[5]
 
     pkt = bytearray([msg_key & 0xFF, 0x00]) + hdr + payload
     pkt[1] = crc7_sync(bytes(pkt[2:])) & 0x7F
@@ -1172,37 +1046,50 @@ class RealMovementController:
     """
 
     def __init__(self, account_id, udp_sock, udp_server, udp_key_bytes,
-                 match_code=None, start_x=0, start_y=0):
-        self.account_id = int(account_id) if str(account_id).isdigit() else 0
-        self.sock       = udp_sock
-        self.server     = udp_server
-        self.key        = udp_key_bytes
-        self.match_code = match_code
+                 match_code=None, start_x=0, start_y=0,
+                 server_coord1: int = 0, server_coord2: int = 0):
+        self.account_id    = int(account_id) if str(account_id).isdigit() else 0
+        self.sock          = udp_sock
+        self.server        = udp_server
+        self.key           = udp_key_bytes
+        self.match_code    = match_code
+
+        # session room identifiers from S2C match-join UDP packet
+        # set via set_server_coords() once captured, or stays 0 (zero fallback)
+        self._server_coord1 = server_coord1
+        self._server_coord2 = server_coord2
 
         # base origin (world units) — chaos kinematics offsets from here
         self._base_x = float(start_x)
-        self._base_y = 0.0          # y = vertical, kept flat
-        self._base_z = float(start_y)  # map z from caller's y
+        self._base_y = 0.0
+        self._base_z = float(start_y)
 
-        # chaos tick counter (drives generate_chaos_kinematics)
+        # chaos tick counter
         self._chaos_tick = 0
         self._chaos_rng  = random.Random(self.account_id ^ random.getrandbits(32))
 
-        # packet counters (match capture pattern)
-        self._counter   = random.randint(10000, 15000)
-        self._srv_tick  = random.randint(1, 10)         # uint32 small int in tail
-        self._cmd_cycle = list(range(REAL_MOVE_HDR_CMD_MIN, REAL_MOVE_HDR_CMD_MAX + 1))
-        self._cmd_idx   = 0
+        # packet counters
+        self._counter        = random.randint(10000, 15000)
+        self._srv_tick       = random.randint(1, 10)
         self._last_tick_bump = 0.0
+
+        # hdr[1] sub_cmd cycling from capture pool
+        self._sub_cmd_pool = list(REAL_MOVE_HDR_SUB_CMDS)
+        self._sub_cmd_idx  = 0
 
         # control
         self._stop_evt = asyncio.Event()
         self._task     = None
 
-    def _next_cmd(self) -> int:
-        cmd = self._cmd_cycle[self._cmd_idx % len(self._cmd_cycle)]
-        self._cmd_idx += 1
-        return cmd
+    def set_server_coords(self, coord1: int, coord2: int):
+        """Update session room identifiers after S2C match-join packet is parsed."""
+        self._server_coord1 = coord1
+        self._server_coord2 = coord2
+
+    def _next_sub_cmd(self) -> int:
+        v = self._sub_cmd_pool[self._sub_cmd_idx % len(self._sub_cmd_pool)]
+        self._sub_cmd_idx += 1
+        return v
 
     def _next_msg_key(self) -> int:
         return random.choice([0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d])
@@ -1216,6 +1103,10 @@ class RealMovementController:
                 base_z   = self._base_z,
                 rng      = self._chaos_rng,
             )
+            # accumulate position — bot travels across map each tick
+            self._base_x = kin["x"]
+            self._base_z = kin["z"]
+
             # angle: radians → 0-255 byte
             angle_raw = int((kin["angle"] / (2 * math.pi)) * 255) & 0xFF
             # speed: float → byte clamp 0-127
@@ -1226,19 +1117,21 @@ class RealMovementController:
             self._counter = (self._counter + random.randint(250, 440)) & 0xFFFF
 
             payload = _build_real_move_payload(
-                x          = int(kin["x"]),
-                y          = int(kin["z"]),   # z → y in packet (horizontal plane)
-                angle_raw  = angle_raw,
-                tick       = self._srv_tick,
-                counter    = self._counter,
-                move_state = move_state,
-                speed_byte = speed_byte,
+                x             = int(kin["x"]),
+                y             = int(kin["z"]),   # z → y in packet (horizontal plane)
+                angle_raw     = angle_raw,
+                tick          = self._srv_tick,
+                counter       = self._counter,
+                move_state    = move_state,
+                speed_byte    = speed_byte,
+                server_coord1 = self._server_coord1,
+                server_coord2 = self._server_coord2,
             )
             pkt = _build_real_move_packet(
                 udp_key_bytes = self.key,
                 msg_key       = self._next_msg_key(),
                 payload       = payload,
-                cmd           = self._next_cmd(),
+                sub_cmd_byte  = self._next_sub_cmd(),
             )
             _udp_sendto(self.sock, pkt, self.server)
             return True
@@ -1269,11 +1162,10 @@ class RealMovementController:
             self._chaos_tick += 1
 
             # idle phase → slower interval, otherwise 100ms
-            kin_state = generate_chaos_kinematics(
-                self._chaos_tick, self._base_x, self._base_y, self._base_z,
-                rng=self._chaos_rng,
-            )["move_state"]
-            interval = REAL_MOVE_IDLE_MS / 1000.0 if kin_state == 0 \
+            # peek next tick's phase without advancing position
+            _next_phase = (self._chaos_tick % 120) / 120.0
+            _next_idle = (0.35 <= _next_phase < 0.55)
+            interval = REAL_MOVE_IDLE_MS / 1000.0 if _next_idle \
                        else REAL_MOVE_TICK_MS / 1000.0
             try:
                 await asyncio.wait_for(self._stop_evt.wait(), timeout=interval)
@@ -1535,8 +1427,106 @@ async def grant_token(uid, password, gop_url, app_version):
     return None
 
 # ==================== PAYLOAD ====================
+# ── per-account deterministic fingerprint helpers ──────────────────────────
+_BD_CITIES = [
+    ("Dhaka","A"),("Chittagong","B"),("Sylhet","C"),("Rajshahi","D"),
+    ("Khulna","D"),("Barisal","E"),("Rangpur","F"),("Mymensingh","G"),
+    ("Comilla","H"),("Narayanganj","I"),("Gazipur","J"),("Tangail","K"),
+    ("Bogura","L"),("Jessore","M"),("Dinajpur","N"),("Noakhali","O"),
+    ("Feni","P"),("Brahmanbaria","Q"),("Cox's Bazar","R"),("Jamalpur","S"),
+]
+_SAMSUNG_MODELS = [
+    "samsung SM-A135F","samsung SM-A325F","samsung SM-A525F","samsung SM-A035F",
+    "samsung SM-A235F","samsung SM-M135F","samsung SM-M325F","samsung SM-A736B",
+    "samsung SM-A528B","samsung SM-A146P","samsung SM-A045F","samsung SM-M546B",
+    "samsung SM-A556E","samsung SM-E135F","samsung SM-A546E","samsung SM-M336BU",
+    "samsung SM-A245F","samsung SM-G991B","samsung SM-A715F","samsung SM-A225F",
+]
+_GPU_MODELS = [
+    ("Mali-G52","OpenGL ES 3.2 v1.r38p1-01bet0-mbs2v41_0.6d20ec041e51b2f2d25dfc265586ebe8",3702),
+    ("Mali-G57","OpenGL ES 3.2 v1.r40p0-01bet0.56688ba68bd4b7a2cba96d2f6cde61ac",3840),
+    ("Adreno 618","OpenGL ES 3.2 V@0615.73 (GIT@ea8bbcf)",4096),
+    ("Mali-G68","OpenGL ES 3.2 v1.r41p0-00rel0.b5c2634e1b8e3b3d8e34b8e3b4e3b3d8",3968),
+    ("Adreno 610","OpenGL ES 3.2 V@0502.0 (GIT@a3f56da)",3584),
+    ("Mali-G76","OpenGL ES 3.2 v1.r36p0-00rel0.b5c2634e1b8e3b3d8",4224),
+    ("PowerVR GE8320","OpenGL ES 3.2 build 1.14@6020469",3200),
+    ("Adreno 640","OpenGL ES 3.2 V@0636.0 (GIT@a7c65b0)",4480),
+]
+_APK_HASHES = [
+    "b8e0cd5e295eee42f5860d3c86e483dd","a1f3c72d84e5b619d3c8f2a7b0e9d541",
+    "c3d7e9f2a4b6c8d0e2f4a6b8c0d2e4f6","d5e7f9a1b3c5d7e9f1a3b5c7d9e1f3a5",
+    "f1a3b5c7d9e1f3a5b7c9d1e3f5a7b9c1","e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2",
+    "71a9b3c5d7e9f1a3b5c7d9e1f3a5b7c9","8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f",
+]
+_ANDROID_IDS = [
+    "4503454457550c07","6107a8f3d2e94b15","8a2c5e7f1b3d6890",
+    "2f9d4c6a8b0e3715","b1c3d5e7f9a1b3c5","3e5f7a9b1c3d5e7f",
+    "9b1c3d5e7f9a1b3c","5d7f9a1b3c5d7f9a","7f9a1b3c5d7f9a1b","1b3c5d7f9a1b3c5d",
+]
+_BUILD_IDS = [
+    "UP1A.231005.007/E135FXXSEEZE2","SP1A.210812.016.A225FXXU6CWB1",
+    "RP1A.200720.012/A736BXXU5CWK1","QP1A.190711.020/A525FXXU8DWC1",
+    "TP1A.220624.014/A546EXXU5DXF1","UP1A.231005.007/G991BXXU8FWL1",
+    "SP1A.210812.016.A045FXXU3BWG1","RP1A.200720.012/M325FXXU5DWC1",
+]
+_IP_POOLS = [
+    ("103.{}.{}.{}","BD-GP"),("103.{}.{}.{}","BD-BL"),
+    ("182.{}.{}.{}","BD-TT"),("202.{}.{}.{}","BD-CC"),
+    ("103.{}.{}.{}","BD-RB"),("27.{}.{}.{}","BD-GP2"),
+]
+
+def _fp_rng(seed: int) -> random.Random:
+    """Stable per-account RNG seeded from open_id."""
+    return random.Random(seed ^ 0xDEADBEEF_C0FFEE42)
+
+def _fake_ip(open_id: int) -> str:
+    rng = _fp_rng(open_id)
+    pool_fmt = rng.choice(_IP_POOLS)[0]
+    return pool_fmt.format(rng.randint(1,254), rng.randint(1,254), rng.randint(2,253))
+
+def _fake_android_id(open_id: int) -> str:
+    rng = _fp_rng(open_id + 1)
+    base = rng.choice(_ANDROID_IDS)
+    suffix = format(rng.randint(0, 0xFF), "02x")
+    return base + suffix
+
+def _fake_hash(open_id: int, salt: int) -> str:
+    import hashlib
+    return hashlib.md5(f"{open_id}:{salt}:ffbot".encode()).hexdigest()
+
+def _fake_apk_path(open_id: int) -> str:
+    rng = _fp_rng(open_id + 3)
+    rand_seg = "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") for _ in range(22))
+    rand_seg2 = "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") for _ in range(22))
+    apk_hash = rng.choice(_APK_HASHES)
+    return (
+        f"/data/app/~~{rand_seg}==/com.dts.freefireth-{rand_seg2}==/lib/arm",
+        f"{apk_hash}|/data/app/~~{rand_seg}==/com.dts.freefireth-{rand_seg2}==/base.apk",
+    )
+
+def _fake_resolution(open_id: int):
+    rng = _fp_rng(open_id + 4)
+    pairs = [(1600,720),(1920,1080),(2400,1080),(1560,720),(2340,1080),(1280,720)]
+    h, w = rng.choice(pairs)
+    dpi = rng.choice([320, 338, 360, 400, 420, 440, 480])
+    return h, w, str(dpi)
+
 async def get_payload(access_token, open_id, platform, version, lang_code="en"):
-    device_id = f"Google|{uuid.uuid4()}"
+    oid = int(open_id) if str(open_id).isdigit() else abs(hash(str(open_id)))
+    rng = _fp_rng(oid)
+
+    # per-account fingerprint — only fields server does NOT cross-validate
+    android_id  = _fake_android_id(oid)   # f102 — safe
+    fake_ip     = _fake_ip(oid)            # f20  — safe
+    lib_path, apk_path = _fake_apk_path(oid)  # f74/f77 — safe
+    hash57      = _fake_hash(oid, 57)      # f57  — safe
+    hash107     = _fake_hash(oid, 107)     # f107 — safe
+    city, city_code = _BD_CITIES[oid % len(_BD_CITIES)]  # f90/f91
+
+    device_id = f"Google|{uuid.uuid4()}"  # fresh each call
+
+    # f8/f12/f13/f14/f16/f17/f18/f25/f26/f92 — kept FIXED
+    # server cross-checks model↔GPU↔build_id↔region, changing them causes 400
     major_login = {
         "3": str(datetime.now())[:-7], "4": "free fire", "5": 1,
         "7": f"{version}",
@@ -1546,17 +1536,17 @@ async def get_payload(access_token, open_id, platform, version, lang_code="en"):
         "15": "ARMv7 VFPv3 NEON | 2002 | 8",
         "16": 3702, "17": "Mali-G52",
         "18": "OpenGL ES 3.2 v1.r38p1-01bet0-mbs2v41_0.6d20ec041e51b2f2d25dfc265586ebe8",
-        "19": device_id, "20": "104.28.197.151", "21": lang_code,
+        "19": device_id, "20": fake_ip, "21": lang_code,
         "22": f"{open_id}", "23": f"{platform}", "24": "Handheld",
         "25": "samsung SM-E135F", "26": "ID",
         "29": f"{access_token}", "30": 1, "42": "Cellular",
-        "57": "7428b253defc164018c604a1ebbfebdf",
+        "57": hash57,
         "60": 52037, "61": 5355, "62": 3723, "63": 3,
         "64": 5483, "65": 52037, "66": 5483, "67": 52037,
         "73": 2,
-        "74": "/data/app/~~yACsV8QOk9OexgajWQP30A==/com.dts.freefireth-Bi_wPVrrhYM2nYncc29q7Q==/lib/arm",
+        "74": lib_path,
         "76": 1,
-        "77": "b8e0cd5e295eee42f5860d3c86e483dd|/data/app/~~yACsV8QOk9OexgajWQP30A==/com.dts.freefireth-Bi_wPVrrhYM2nYncc29q7Q==/base.apk",
+        "77": apk_path,
         "78": 3, "79": 1, "81": "32", "83": "2019121229",
         "86": "OpenGLES2", "87": 8191, "88": int(platform),
         "92": 16091, "93": "android",
@@ -1565,14 +1555,14 @@ async def get_payload(access_token, open_id, platform, version, lang_code="en"):
         "96": "{\"cur_rate\":null,\"support_etc2\":false}",
         "97": 1, "98": 1,
         "99": f"{platform}", "100": f"{platform}",
-        "102": "4503454457550c0766",
+        "102": android_id,
         "104": 53792, "105": 1,
         "106": "https://dl-bs.ggpolarbear.com/live/ABHotUpdates/|https://core-bs.ggpolarbear.com/live/ABHotUpdates/|6b2078db9d22dd98f8e9386a39af8462",
-        "107": "c8e41b7a93f02d56e1a94c7b8203f5d1",
+        "107": hash107,
     }
     get_login_data = dict(major_login)
-    get_login_data["90"] = "Khulna"
-    get_login_data["91"] = "D"
+    get_login_data["90"] = city
+    get_login_data["91"] = city_code
     get_login_data["99"] = "0"
     get_login_data["103"] = 1
     proto1 = create_proto(major_login).hex()
@@ -1582,11 +1572,15 @@ async def get_payload(access_token, open_id, platform, version, lang_code="en"):
 async def major_login(payload, login_url, release_version):
     url = f"{login_url.rstrip('/')}/MajorLogin"
     req_headers = {
-        "Accept": "*/*", "Authorization": "Bearer ",
-        "Content-Type": "application/x-www-form-urlencoded",
+        "Host": login_url.rstrip("/").replace("https://", "").replace("http://", "").split("/")[0],
+        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+        "Accept": "*/*",
+        "Accept-Encoding": "deflate, gzip",
+        "X-GA-SV": str(int(time.time())),
+        "Authorization": "Bearer ",
+        "X-GA": "v1 1",
         "ReleaseVersion": f"{release_version}",
-        "User-Agent": "UnityPlayer/2018.4.12f1",
-        "X-GA": "v1 1", "X-GA-SV": str(int(time.time())),
+        "Content-Type": "application/x-www-form-urlencoded",
         "X-Unity-Version": "2018.4.12f1",
     }
     try:
@@ -1628,11 +1622,18 @@ async def major_login(payload, login_url, release_version):
 
 async def get_login_data(payload, jwt_token, server_url, release_version):
     url = f"{server_url.rstrip('/')}/GetLoginData"
-    hdrs = {"Accept":"*/*","Authorization":f"Bearer {jwt_token}",
-        "Content-Type":"application/x-www-form-urlencoded",
-        "ReleaseVersion":f"{release_version}",
-        "User-Agent":"UnityPlayer/2018.4.12f1","X-GA":"v1 1",
-        "X-GA-SV":str(int(time.time())),"X-Unity-Version":"2018.4.12f1"}
+    hdrs = {
+        "Host": server_url.rstrip("/").replace("https://", "").replace("http://", "").split("/")[0],
+        "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+        "Accept": "*/*",
+        "Accept-Encoding": "deflate, gzip",
+        "X-GA-SV": str(int(time.time())),
+        "Authorization": f"Bearer {jwt_token}",
+        "X-GA": "v1 1",
+        "ReleaseVersion": f"{release_version}",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Unity-Version": "2018.4.12f1",
+    }
     try:
         ssl_ctx = ssl.create_default_context()
         ssl_ctx.check_hostname = False; ssl_ctx.verify_mode = ssl.CERT_NONE
@@ -2100,7 +2101,6 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code,
     match_start_time = time.time()
     ping_task = None; sock = None
     ping_stop = asyncio.Event()
-    movement_ctrl = None
     real_movement_ctrl = None
     uid_str = str(account_id)
     completed_cleanly = False
@@ -2124,12 +2124,6 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code,
         send_lock = asyncio.Lock()
         ping_task = asyncio.create_task(keepalive_ping(sock, resolved_ip, port, udp_key_bytes, match_code, ping_stop))
         last_activity = time.time()
-
-        movement_ctrl = MovementController(
-            account_id=account_id, account_region=player_region,
-            key=key, iv=iv, tcp_writer=None,
-            udp_sock=sock, udp_server=(resolved_ip, port),
-            udp_key_bytes=udp_key_bytes, match_code=match_code)
 
         real_movement_ctrl = RealMovementController(
             account_id    = account_id,
@@ -2157,7 +2151,6 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code,
                     _udp_sendto(sock, bytes.fromhex(sharma), (resolved_ip, port))
                     ack_state = "thunder_sharma_sent"
                     print_success(f"[MATCH #{match_index}] Playing in-game!")
-                    movement_ctrl.start()
                     real_movement_ctrl.start()
                 except Exception as e:
                     print_error(f"[MATCH #{match_index}] startup: {e}")
@@ -2206,6 +2199,33 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code,
                                 if reply:
                                     _udp_sendto(sock, reply, server_addr)
                                     join_match_received = True
+                                    # extract server_coords from JOIN_MATCH content
+                                    try:
+                                        jc = frame.get("content") or b""
+                                        if len(jc) >= 10:
+                                            def _dv(d, p):
+                                                r = 0; s = 0
+                                                while p < len(d):
+                                                    b = d[p]; p += 1
+                                                    r |= (b & 0x7F) << s; s += 7
+                                                    if not (b & 0x80): break
+                                                return r, p
+                                            # scan content for two large consecutive varints
+                                            # that match the session-fixed coord pattern
+                                            pos = 0; best = (0, 0)
+                                            while pos < len(jc) - 4:
+                                                v1, p1 = _dv(jc, pos)
+                                                if v1 > 0x0FFFFFFF and p1 < len(jc):
+                                                    v2, p2 = _dv(jc, p1)
+                                                    if v2 > 0x0FFFFFFF:
+                                                        best = (v1, v2)
+                                                        break
+                                                pos += 1
+                                            if best[0] and best[1] and real_movement_ctrl:
+                                                real_movement_ctrl.set_server_coords(best[0], best[1])
+                                                print_info(f"[🚀] ServerCoords set: {best[0]:X} {best[1]:X}")
+                                    except Exception:
+                                        pass
             except asyncio.TimeoutError:
                 if ack_state == "ready_to_send_thunder" and not thunder_sent:
                     await send_thunder_sharma_inline()
@@ -2232,9 +2252,6 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code,
         print_error(f"[MATCH #{match_index}] {e}")
         return f"match #{match_index} error"
     finally:
-        if movement_ctrl:
-            try: await movement_ctrl.stop()
-            except Exception: pass
         if real_movement_ctrl:
             try: await real_movement_ctrl.stop()
             except Exception: pass
