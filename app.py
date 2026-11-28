@@ -1903,7 +1903,9 @@ async def classify(frame):
     if msg_name == "UDP_HELLO": return "HELLO"
     if msg_name == "UDP_ACK": return "ACK"
     if msg_name == "UDP_PING": return "PING"
-    if msg_name == "RUDP_JOIN_MATCH": return "JOIN_MATCH"
+    if msg_name == "RUDP_JOIN_MATCH" or cmd == 6147: return "JOIN_MATCH"
+    # cmd_1280 = server periodic keepalive (observed in capture every ~30 pkts)
+    if cmd == 1280: return "SERVER_KA"
     if msg_name.startswith("RUDP_"): return msg_name
     if msg_name.startswith("UDP_"): return msg_name
     return "DATA"
@@ -1945,6 +1947,9 @@ async def reply_for(frame, key, mask, ack_key=0x68, ping_key=0x6D, hello_key=0x5
                                         counter + b"\x00\x00\x00", key, encrypted=False)
     if typ == "JOIN_MATCH":
         return typ, await build_packet(ack_key, nr, 0, 2, None, 1, b"\x02\x00", key)
+    if typ == "SERVER_KA":
+        # cmd_1280 periodic server keepalive — ACK it back (capture shows C2S ACK follows)
+        return typ, await build_packet(ack_key, nr, 0, 2, None, 1, b"\x01\x00", key)
     return typ, None
 
 async def keepalive_ping(sock, ip, port, key_bytes, mask, stop_event):
@@ -2176,7 +2181,7 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code,
                                 _udp_sendto(sock, ack, server_addr)
                             except Exception: pass
                             continue
-                        if ptype in ["ACK","PING","HELLO","JOIN_MATCH"]:
+                        if ptype in ["ACK","PING","HELLO","JOIN_MATCH","SERVER_KA"]:
                             if ptype == "HELLO" and ack_state == "waiting_for_hello_reply":
                                 typ, reply = await reply_for(frame, udp_key_bytes, match_code, ack_style="short")
                                 if reply: _udp_sendto(sock, reply, server_addr)
@@ -2194,6 +2199,12 @@ async def play_game(server_ip_port, thunder, sharma, udp_key, match_code,
                             elif ptype == "PING":
                                 typ, reply = await reply_for(frame, udp_key_bytes, match_code)
                                 if reply: _udp_sendto(sock, reply, server_addr)
+                            elif ptype == "SERVER_KA":
+                                # ACK the server periodic keepalive immediately
+                                try:
+                                    typ, reply = await reply_for(frame, udp_key_bytes, match_code)
+                                    if reply: _udp_sendto(sock, reply, server_addr)
+                                except Exception: pass
                             elif ptype == "JOIN_MATCH" and not join_match_received:
                                 typ, reply = await reply_for(frame, udp_key_bytes, match_code)
                                 if reply:
